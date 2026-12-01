@@ -28,14 +28,47 @@ OUTPUT_DIR = "/output"
 FALLBACK_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
 
 
-def choose_output_path() -> str:
-    """Prefer the sandbox /output; fall back to ./output locally."""
+def _dir_writable(directory: str) -> bool:
+    """True when directory exists as a directory and accepts a new file.
+
+    makedirs(exist_ok=True) alone cannot tell us this: it succeeds
+    when the directory already exists even if it is read-only, so a
+    later copyfile would raise an uncaught PermissionError instead of
+    falling back. A tiny probe file settles writability up front.
+    """
     try:
-        os.makedirs(OUTPUT_DIR, exist_ok=True)
-        return os.path.join(OUTPUT_DIR, "entry.png")
+        os.makedirs(directory, exist_ok=True)
+    except FileExistsError:
+        # The path exists but is a regular file, not a directory.
+        return False
     except OSError:
-        os.makedirs(FALLBACK_DIR, exist_ok=True)
-        return os.path.join(FALLBACK_DIR, "entry.png")
+        return False
+    if not os.path.isdir(directory):
+        return False
+    probe = os.path.join(directory, ".write-probe")
+    try:
+        with open(probe, "wb") as handle:
+            handle.write(b"")
+    except OSError:
+        return False
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+    return True
+
+
+def choose_output_path() -> str:
+    """Prefer the sandbox /output; fall back to ./output locally.
+
+    /output is used only when it is provably writable; otherwise the
+    entry lands in ./output. Raises OSError when neither directory
+    can be used, so main() can report it instead of trace-backing.
+    """
+    for directory in (OUTPUT_DIR, FALLBACK_DIR):
+        if _dir_writable(directory):
+            return os.path.join(directory, "entry.png")
+    raise OSError(f"no writable output directory ({OUTPUT_DIR} or {FALLBACK_DIR})")
 
 
 def png_dimensions(data: bytes) -> tuple[int, int]:
@@ -75,14 +108,31 @@ def main() -> int:
         )
         return 1
 
-    path = choose_output_path()
-    shutil.copyfile(SOURCE, path)
-    os.chmod(path, 0o644)
+    try:
+        path = choose_output_path()
+    except OSError as exc:
+        print(f"error: cannot pick an output path: {exc}", file=sys.stderr)
+        return 1
+    try:
+        shutil.copyfile(SOURCE, path)
+    except OSError as exc:
+        print(f"error: cannot write {path}: {exc}", file=sys.stderr)
+        return 1
+    try:
+        os.chmod(path, 0o644)
+    except OSError as exc:
+        # Best effort only: the entry is already written byte-for-byte,
+        # and a filesystem that rejects chmod must not fail the run.
+        print(f"warning: chmod {path} failed: {exc}", file=sys.stderr)
 
     # Read-back verification: the graded file must be byte-for-byte the
     # rehearsed portrait and still inside the gate.
-    with open(path, "rb") as handle:
-        written = handle.read()
+    try:
+        with open(path, "rb") as handle:
+            written = handle.read()
+    except OSError as exc:
+        print(f"error: cannot read back {path}: {exc}", file=sys.stderr)
+        return 1
     if written != source_bytes:
         print("error: entry.png differs from dog.png", file=sys.stderr)
         return 1
